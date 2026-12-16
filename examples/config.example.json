@@ -1,0 +1,12 @@
+{
+  "port": 8787,
+  "network": "127.0.0.0/8",
+  "stale_minutes": 720,
+  "rooms": {
+    "r1": {
+      "windows": ["w1"],
+      "thermostats": {"t1": ["off", "heat"]},
+      "mode_only_verified": false
+    }
+  }
+}

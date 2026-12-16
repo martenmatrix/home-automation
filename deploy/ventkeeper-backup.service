@@ -1,0 +1,11 @@
+[Unit]
+Description=Back up Ventkeeper state and configuration
+ConditionPathExists=/var/lib/ventkeeper/state.db
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ventkeeper-admin backup
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true

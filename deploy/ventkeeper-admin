@@ -1,0 +1,211 @@
+#!/usr/bin/python3 -I
+"""Local Linux installation, maintenance and authenticated diagnostics."""
+import datetime
+import fcntl
+import http.client
+import json
+import os
+from pathlib import Path
+import pwd
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+
+ETC = Path("/etc/ventkeeper")
+DATA = Path("/var/lib/ventkeeper")
+DB = DATA / "state.db"
+BACKUPS = Path("/var/backups/ventkeeper")
+BIN = Path("/usr/local/bin/ventkeeper")
+ADMIN = Path("/usr/local/sbin/ventkeeper-admin")
+SYSTEM = Path("/etc/systemd/system")
+UNITS = ("ventkeeper.service", "ventkeeper-backup.service", "ventkeeper-backup.timer")
+SOURCE = Path(__file__).resolve().parent
+
+
+def call(*args):
+    subprocess.run(args, check=True)
+
+
+def install(source, dest, mode="755", owner="root", group="root"):
+    temp = dest.with_name(dest.name + ".new")
+    call("install", "-o", owner, "-g", group, "-m", mode, source, temp)
+    temp.replace(dest)
+
+
+def read_api(endpoint):
+    port = json.loads((ETC / "config.json").read_bytes())["port"]
+    key = (ETC / "token").read_text().strip()
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+    try:
+        conn.request("GET", endpoint, headers={"Authorization": "Bearer " + key})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError("local API unavailable")
+        return json.load(response)
+    finally:
+        conn.close()
+
+
+def start():
+    call("systemctl", "daemon-reload")
+    call("systemctl", "enable", "--now", "ventkeeper", "ventkeeper-backup.timer")
+    for _ in range(15):
+        try:
+            if read_api("/health") == {"status": "ok"}:
+                return
+        except (OSError, RuntimeError, http.client.HTTPException):
+            pass
+        time.sleep(1)
+    raise RuntimeError("startup failed; check the service journal")
+
+
+def copy_db(source, dest, hold=False):
+    if source.is_symlink() or not source.is_file() or dest.exists():
+        raise RuntimeError("unsafe or missing database path")
+    src = sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)
+    dst = sqlite3.connect(dest)
+    try:
+        src.backup(dst)
+        if dst.execute("PRAGMA quick_check").fetchone() != ("ok",):
+            raise RuntimeError("database integrity check failed")
+        if hold:
+            for room, raw in dst.execute("SELECT id,state FROM rooms").fetchall():
+                state = json.loads(raw)
+                for device in state["devices"].values():
+                    device["manual_review"] = True
+                dst.execute("UPDATE rooms SET state=? WHERE id=?",
+                            (json.dumps(state).encode(), room))
+            dst.commit()
+    finally:
+        src.close()
+        dst.close()
+
+
+def backup():
+    BACKUPS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    out = BACKUPS / ("save-" + stamp)
+    pending = BACKUPS / (".pending-" + stamp)
+    pending.mkdir()
+    try:
+        copy_db(DB, pending / "state.db")
+        for path in (ETC / "config.json", ETC / "token", BIN, ADMIN,
+                     *(SYSTEM / unit for unit in UNITS)):
+            shutil.copyfile(path, pending / path.name)
+        os.sync()
+        pending.rename(out)
+    except BaseException:
+        shutil.rmtree(pending)
+        raise
+    print("Saved", out, flush=True)
+    return out
+
+
+def prune():
+    for path in sorted(BACKUPS.glob("save-*"), reverse=True)[7:]:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+
+
+def restore(archive, rollback=False):
+    # Explicit disaster recovery retains the installed runtime for cross-CPU moves.
+    # An immediate failed upgrade also rolls back the previous executable and units.
+    if rollback:
+        install(archive / BIN.name, BIN)
+        install(archive / ADMIN.name, ADMIN)
+        for unit in UNITS:
+            install(archive / unit, SYSTEM / unit, "644")
+    for name in ("config.json", "token"):
+        install(archive / name, ETC / name, "640", group="ventkeeper")
+    temp = archive.parent / (".restoring-" + secrets.token_hex(8))
+    try:
+        copy_db(archive / "state.db", temp, hold=not rollback)
+        if any(DATA.glob("state.db-*")):
+            raise RuntimeError("recover SQLite journal before restoring")
+        install(temp, DB, "600", "ventkeeper", "ventkeeper")
+    finally:
+        temp.unlink(missing_ok=True)
+    start()
+
+
+def deploy():
+    try:
+        pwd.getpwnam("ventkeeper")
+    except KeyError:
+        call("useradd", "--system", "--user-group", "--home-dir", DATA,
+             "--no-create-home", "--shell", "/usr/sbin/nologin", "ventkeeper")
+    call("install", "-d", "-m", "750", "-g", "ventkeeper", ETC)
+    call("install", "-d", "-m", "700", "-o", "ventkeeper", "-g", "ventkeeper", DATA)
+    if not (ETC / "token").exists():
+        with (ETC / "token").open("x") as f:
+            f.write(secrets.token_hex(32) + "\n")
+        shutil.chown(ETC / "token", group="ventkeeper")
+        (ETC / "token").chmod(0o640)
+    if not (ETC / "config.json").exists():
+        install(SOURCE / "config.example.json", ETC / "config.json", "640", group="ventkeeper")
+    call(SOURCE / BIN.name, "-check")
+    previous = None
+    if BIN.exists() and DB.exists():
+        call("systemctl", "stop", "ventkeeper")
+        try:
+            previous = backup()
+        except BaseException:
+            call("systemctl", "start", "ventkeeper")
+            raise
+    try:
+        install(SOURCE / BIN.name, BIN)
+        install(SOURCE / ADMIN.name, ADMIN)
+        for unit in UNITS:
+            install(SOURCE / unit, SYSTEM / unit, "644")
+        start()
+    except BaseException:
+        if previous:
+            call("systemctl", "stop", "ventkeeper")
+            restore(previous, rollback=True)
+        raise
+    print("Ventkeeper is ready")
+    prune()
+
+
+def main(args):
+    if os.geteuid() != 0:
+        sys.exit("Run the maintenance tool with sudo")
+    os.umask(0o077)
+    endpoints = {"status": "/v1/status", "history": "/v1/history", "health": "/health"}
+    if len(args) == 1 and args[0] in endpoints:
+        print(json.dumps(read_api(endpoints[args[0]]), indent=2))
+        return
+    with open("/run/ventkeeper-admin.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args == ["install"]:
+            deploy()
+        elif args == ["backup"]:
+            backup()
+            prune()
+        elif len(args) == 2 and args[0] == "restore":
+            archive = Path(args[1]).resolve()
+            if archive.parent != BACKUPS or not archive.name.startswith("save-"):
+                sys.exit("Choose a save directory under " + str(BACKUPS))
+            call(BIN, "-check", "-config", archive)
+            call("systemctl", "stop", "ventkeeper")
+            previous = None
+            try:
+                previous = backup()
+                restore(archive)
+            except BaseException:
+                if previous:
+                    call("systemctl", "stop", "ventkeeper")
+                    restore(previous, rollback=True)
+                else:
+                    call("systemctl", "start", "ventkeeper")
+                raise
+            prune()
+        else:
+            sys.exit("Usage: ventkeeper-admin install|health|status|history|backup|restore PATH")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

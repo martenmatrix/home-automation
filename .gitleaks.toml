@@ -1,0 +1,17 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "local-host"
+description = "Private network or mDNS endpoint"
+regex = '''(?i)\b(?:(?:10|192\.168|172\.(?:1[6-9]|2[0-9]|3[01]))\.(?:[0-9]{1,3}\.){1,2}[0-9]{1,3}|[a-z0-9-]+\.local)\b'''
+
+[[rules]]
+id = "personal-path"
+description = "User home path"
+regex = '''/(?:Users|home)/[a-zA-Z0-9_.-]+/'''
+
+[[rules]]
+id = "private-files"
+description = "Private configuration or runtime data"
+path = '''(^|/)(config\.json|token|.*\.(sqlite|db|log|pem|key)([.-].*)?)$'''

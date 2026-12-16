@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+arch=${1:-arm}
+case "$arch" in arm|arm64|amd64) ;; *) echo "Use arm, arm64 or amd64" >&2; exit 2 ;; esac
+out="dist/ventkeeper-linux-$arch"
+mkdir -p "$out"
+CGO_ENABLED=0 GOOS=linux GOARCH="$arch" GOARM=7 go build -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w" -o "$out/ventkeeper" .
+cp deploy/ventkeeper-admin deploy/ventkeeper.service deploy/ventkeeper-backup.timer deploy/ventkeeper-backup.service examples/config.example.json LICENSE README.md "$out/"
+mkdir -p "$out/docs"
+cp docs/apple-home.md docs/design.md docs/operations.md "$out/docs/"
+python3 - "$out" <<'PY'
+import gzip
+import sys
+import tarfile
+from pathlib import Path
+
+root = Path(sys.argv[1])
+files = ("ventkeeper", "ventkeeper-admin", "ventkeeper.service",
+         "ventkeeper-backup.timer", "ventkeeper-backup.service",
+         "config.example.json", "LICENSE", "README.md",
+         "docs/apple-home.md", "docs/design.md", "docs/operations.md")
+with gzip.GzipFile(str(root) + ".tar.gz", "wb", mtime=0) as stream:
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        for name in files:
+            data = root / name
+            info = tarfile.TarInfo(root.name + "/" + name)
+            info.size = data.stat().st_size
+            info.mode = 0o755 if name in ("ventkeeper", "ventkeeper-admin") else 0o644
+            with data.open("rb") as source:
+                archive.addfile(info, source)
+PY
+shasum -a 256 "$out.tar.gz"
