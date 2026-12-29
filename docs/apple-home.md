@@ -25,6 +25,8 @@ For a heater exposing [Active](https://developer.apple.com/documentation/homekit
 
 Use the editor's typed Active/Inactive choices where available. Treat a missing value as an error before testing for false. Never use **Status Active** (service health), heating activity or threshold temperature as the enable switch. A Heat picker with a temperature slider and no way to exclude the threshold is insufficient evidence of independent control. Leave writes disabled until a control or inspected scene explicitly targets Active alone.
 
+For a thermostat configured with `off` and `on`, the server also accepts the text labels **Off**, **Inactive**, **Aus**, **Inaktiv**, **On**, **Active**, **Ein** and **Aktiv**, ignoring case and surrounding whitespace. It stores and returns the canonical `off` and `on` modes. Missing and unfamiliar labels are rejected.
+
 ### When Home's Heat control includes a temperature
 
 If the accessory exposes **Active**, a compatible scene editor such as Eve can create two Apple Home scenes. The editor is only needed during setup. These steps create no virtual accessories.

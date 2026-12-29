@@ -66,6 +66,28 @@ func storageFailure(w http.ResponseWriter) {
 	problem(w, 503, "storage unavailable; start again with fresh readings")
 }
 
+func parseActiveLabel(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "off", "inactive", "aus", "inaktiv":
+		return "off"
+	case "on", "active", "ein", "aktiv":
+		return "on"
+	default:
+		return ""
+	}
+}
+
+func normalizeActiveModes(room Room, readings map[string]string) {
+	for id, supported := range room.Thermostats {
+		if !slices.Contains(supported, "on") {
+			continue
+		}
+		if mode := parseActiveLabel(readings[id]); mode != "" {
+			readings[id] = mode
+		}
+	}
+}
+
 // Report only fixed categories so diagnostics cannot disclose client input.
 func readingFormat(value string, present bool) string {
 	if !present {
@@ -90,15 +112,14 @@ func readingFormat(value string, present bool) string {
 		return "contact detected label"
 	case "contact not detected", "contact is not detected", "not detected", "kontakt nicht erkannt":
 		return "contact not detected label"
-	case "off", "inactive", "aus", "inaktiv":
-		return "off label"
-	case "on", "active", "ein", "aktiv":
-		return "on label"
 	case "unknown", "unavailable", "null", "none", "<null>", "(null)", "unbekannt", "nicht verfügbar":
 		return "unavailable label"
 	case "heat", "heating", "cool", "cooling", "auto", "automatic":
 		return "target mode label"
 	default:
+		if mode := parseActiveLabel(value); mode != "" {
+			return mode + " label"
+		}
 		return "unrecognized"
 	}
 }
@@ -199,6 +220,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, "invalid snapshot; expected ticket, windows and modes")
 		return
 	}
+	normalizeActiveModes(room, sample.Modes)
 	if err = sample.validate(room); err != nil {
 		logInvalidReadings(room, sample)
 		problem(w, 422, err.Error())

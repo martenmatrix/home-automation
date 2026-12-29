@@ -134,6 +134,7 @@ func TestValidation(t *testing.T) {
 		{"snapshot", `{"ticket":"x","windows":{"w1":"closed"}}`, 422},
 		{"snapshot", `{"ticket":"x","windows":{"w1":"unknown"},"modes":{"t1":"heat"}}`, 422},
 		{"snapshot", `{"ticket":"x","windows":{"w1":"closed"},"modes":{"t1":"idle"}}`, 422},
+		{"snapshot", `{"ticket":"x","windows":{"w1":"closed"},"modes":{"t1":"Inactive"}}`, 422},
 	} {
 		if w := request(a, first+tc.path, []byte(tc.data)); w.Code != tc.want {
 			t.Fatal(tc, w.Code)
@@ -154,6 +155,51 @@ func TestValidation(t *testing.T) {
 		if w.Code != 403 {
 			t.Fatal(path, w.Code)
 		}
+	}
+}
+
+func TestActiveLabelsPauseAndRestore(t *testing.T) {
+	c := config()
+	room := c.Rooms["r1"]
+	room.Thermostats = map[string][]string{"t1": {"off", "on"}}
+	c.Rooms["r1"] = room
+	db, err := openStore(filepath.Join(t.TempDir(), "state.db"), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	a := newAPI(c, rand.Text(), db)
+
+	ticket := begin(t, a, first)
+	post(t, a, first, ticket, sample("open", ""), 422)
+	post(t, a, first, ticket, sample("open", "Unknown"), 422)
+	pause := post(t, a, first, ticket, sample("open", " Aktiv "), 200)
+	if pause.Actions["t1"] != "off" {
+		t.Fatal(pause)
+	}
+	readOff := sample("open", "\u00a0Aus\u00a0")
+	readOff.Readback = true
+	post(t, a, first, pause.Next, readOff, 200)
+	check := post(t, a, first, begin(t, a, first), sample("closed", " Inactive "), 200)
+	if check.Actions["t1"] != "check" {
+		t.Fatal(check)
+	}
+	restore := post(t, a, first, check.Next, sample("closed", "OFF"), 200)
+	if restore.Actions["t1"] != "on" {
+		t.Fatal(restore)
+	}
+	readOn := sample("closed", " On ")
+	readOn.Readback = true
+	post(t, a, first, restore.Next, readOn, 200)
+	rooms, err := a.reports()
+	if err != nil || len(rooms["r1"].State.Devices) != 0 || rooms["r1"].State.Modes["t1"] != "on" {
+		t.Fatal(err, rooms["r1"].State)
+	}
+
+	inactive := post(t, a, first, begin(t, a, first), sample("open", " Inaktiv "), 200)
+	closed := post(t, a, first, inactive.Next, sample("closed", " Aus "), 200)
+	if inactive.Actions["t1"] != "none" || closed.Actions["t1"] != "none" {
+		t.Fatal(inactive, closed)
 	}
 }
 
